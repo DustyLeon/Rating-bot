@@ -18,11 +18,6 @@ const { Pool } = require('pg');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
-const SELF_PROMO_ID = '1475163975242092757';
-function isRatingsChannel(channel) {
-  return channel && channel.isTextBased() && !channel.isThread() &&
-    (channel.id === SELF_PROMO_ID || /(^|[^a-z])demos?([^a-z]|$)/i.test(channel.name));
-}
 const DATABASE_URL  = process.env.DATABASE_URL;
 const CLIENT_ID     = process.env.CLIENT_ID;
 const GUILD_ID      = process.env.GUILD_ID;
@@ -205,22 +200,14 @@ const client = new Client({
 client.once('ready', async () => {
   console.log(`Logged in as ${client.user.tag}`);
   await initDb();
-  const guild = client.guilds.cache.get(GUILD_ID);
-  for (const channel of guild.channels.cache.values()) {
-    if (isRatingsChannel(channel)) {
-      const perms = channel.permissionsFor(client.user);
-      console.log('Ratings channel', channel.name, channel.id, 'ready:',
-        perms.has(['ViewChannel', 'ReadMessageHistory', 'SendMessages']));
-    }
-  }
   await registerCommands();
 });
 
 async function requestRatings(interaction) {
   const target = interaction.targetMessage;
   const reject = content => interaction.reply({ content, ephemeral: true });
-  if (interaction.guildId !== GUILD_ID || !isRatingsChannel(interaction.channel)) {
-    return reject('Request ratings in Self-Promo or Demos.');
+  if (interaction.guildId !== GUILD_ID || !interaction.channel || !target?.reply) {
+    return reject('I can’t access that post here.');
   }
   if (target.author.bot || target.webhookId || target.author.id !== interaction.user.id) {
     return reject('You can only request ratings on your own posts.');
@@ -229,10 +216,14 @@ async function requestRatings(interaction) {
     return reject('Choose a post with a track link or an attached file.');
   }
 
-  await interaction.deferReply({ ephemeral: true });
-  if (!interaction.appPermissions?.has(['ViewChannel', 'ReadMessageHistory', 'SendMessages'])) {
-    return interaction.editReply('I need View Channel, Read Message History and Send Messages here. Please let a moderator know.');
+  const thread = interaction.channel.isThread();
+  const send = thread ? 'SendMessagesInThreads' : 'SendMessages';
+  if (!interaction.appPermissions?.has(['ViewChannel', 'ReadMessageHistory', send])) {
+    return reject('I need View Channel, Read Message History and ' +
+      (thread ? 'Send Messages in Threads' : 'Send Messages') + ' here.');
   }
+
+  await interaction.deferReply({ ephemeral: true });
   const db = await pool.connect();
   let result;
   try {
