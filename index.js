@@ -10,21 +10,22 @@ const {
   REST,
   Routes,
   SlashCommandBuilder,
+  ContextMenuCommandBuilder,
+  ApplicationCommandType,
   EmbedBuilder,
 } = require('discord.js');
 const { Pool } = require('pg');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
-const CHANNEL_ID    = process.env.CHANNEL_ID;
-const SECOND_CHANNEL_ID = process.env.SECOND_CHANNEL_ID; // Optional second ratings channel
-const CHANNEL_IDS = new Set([CHANNEL_ID, SECOND_CHANNEL_ID].filter(Boolean));
+const SELF_PROMO_ID = '1475163975242092757';
+const requestChannels = new Set([SELF_PROMO_ID]);
 const DATABASE_URL  = process.env.DATABASE_URL;
 const CLIENT_ID     = process.env.CLIENT_ID;
 const GUILD_ID      = process.env.GUILD_ID;
 
-if (!DISCORD_TOKEN || !CHANNEL_ID || !DATABASE_URL || !CLIENT_ID || !GUILD_ID) {
-  console.error('Missing required environment variables: DISCORD_TOKEN, CHANNEL_ID, DATABASE_URL, CLIENT_ID, GUILD_ID');
+if (!DISCORD_TOKEN || !DATABASE_URL || !CLIENT_ID || !GUILD_ID) {
+  console.error('Missing required environment variables: DISCORD_TOKEN, DATABASE_URL, CLIENT_ID, GUILD_ID');
   process.exit(1);
 }
 
@@ -81,12 +82,17 @@ async function initDb() {
       level   INTEGER NOT NULL DEFAULT 0
     )
   `);
+  await pool.query('CREATE TABLE IF NOT EXISTS rating_requests (message_id TEXT PRIMARY KEY)');
   console.log('Database ready.');
 }
 
-// ── Slash command registration ────────────────────────────────────────────────
+// ── Guild command registration ────────────────────────────────────────────────
 async function registerCommands() {
   const commands = [
+    new ContextMenuCommandBuilder()
+      .setName('Request Ratings')
+      .setType(ApplicationCommandType.Message)
+      .toJSON(),
     new SlashCommandBuilder()
       .setName('rank')
       .setDescription('Check your current XP and rank')
@@ -99,12 +105,10 @@ async function registerCommands() {
 
   const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
   await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-  console.log('Slash commands registered.');
+  console.log('Registered Request Ratings, /rank and /leaderboard.');
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-// Only attach ratings to posts containing a web link. Also accept a link in an
-// embed, since automated feed posts sometimes put their links there.
 function containsWebLink(message) {
   const urlPattern = /(?:https?:\/\/|www\.)[^\s<>]+/i;
   if (urlPattern.test(message.content || '')) return true;
@@ -140,8 +144,8 @@ function buildModal(messageId) {
   return modal;
 }
 
-async function buildContent(messageId) {
-  const { rows } = await pool.query(
+async function buildContent(messageId, db = pool) {
+  const { rows } = await db.query(
     'SELECT score FROM votes WHERE message_id = $1',
     [messageId]
   );
@@ -198,25 +202,76 @@ const client = new Client({
 client.once('ready', async () => {
   console.log(`Logged in as ${client.user.tag}`);
   await initDb();
+  const guild = client.guilds.cache.get(GUILD_ID);
+  for (const channel of guild.channels.cache.values()) {
+    if (!channel.isTextBased() || channel.isThread()) continue;
+    if (/(^|[^a-z])demos?([^a-z]|$)/i.test(channel.name)) requestChannels.add(channel.id);
+    if (requestChannels.has(channel.id)) {
+      const perms = channel.permissionsFor(client.user);
+      console.log('Ratings channel', channel.name, channel.id, 'ready:',
+        perms.has(['ViewChannel', 'ReadMessageHistory', 'SendMessages']));
+    }
+  }
   await registerCommands();
 });
 
-// New linked submission in either enabled channel → attach rate button
-client.on('messageCreate', async (message) => {
-  if (!CHANNEL_IDS.has(message.channelId)) return;
-  if (message.author.id === client.user.id) return;
-  if (!containsWebLink(message)) return;
-
-  try {
-    const content    = await buildContent(message.id);
-    const components = buildButton(message.id);
-    await message.reply({ content, components, flags: 4096 });
-  } catch (err) {
-    console.error('Failed to post rate button:', err);
+async function requestRatings(interaction) {
+  const target = interaction.targetMessage;
+  const reject = content => interaction.reply({ content, ephemeral: true });
+  if (interaction.guildId !== GUILD_ID || !requestChannels.has(target.channelId)) {
+    return reject('Request ratings in Self-Promo or Demos.');
   }
-});
+  if (target.author.bot || target.webhookId || target.author.id !== interaction.user.id) {
+    return reject('You can only request ratings on your own posts.');
+  }
+  if (!containsWebLink(target) && !target.attachments.size) {
+    return reject('Choose a post with a track link or an attached file.');
+  }
+
+  await interaction.deferReply({ ephemeral: true });
+  const db = await pool.connect();
+  let result;
+  try {
+    await db.query('BEGIN');
+    // The unique key serializes simultaneous requests, including during deploys.
+    const claim = await db.query(
+      'INSERT INTO rating_requests (message_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING message_id',
+      [target.id]
+    );
+    if (!claim.rowCount) {
+      result = 'Ratings have already been requested for this post.';
+    } else {
+      const content = await buildContent(target.id, db);
+      await target.reply({
+        content, components: buildButton(target.id), flags: 4096,
+        allowedMentions: { repliedUser: false },
+      });
+      result = 'Ratings are open on your post.';
+    }
+    await db.query('COMMIT');
+  } catch (error) {
+    await db.query('ROLLBACK');
+    throw error;
+  } finally {
+    db.release();
+  }
+  await interaction.editReply(result);
+}
 
 client.on('interactionCreate', async (interaction) => {
+  if (interaction.isMessageContextMenuCommand() && interaction.commandName === 'Request Ratings') {
+    try {
+      await requestRatings(interaction);
+    } catch (error) {
+      console.error('Request Ratings failed:', error);
+      const content = 'Could not open ratings. Check that I can read and reply in this channel, then try again.';
+      const response = interaction.deferred
+        ? interaction.editReply(content)
+        : interaction.reply({ content, ephemeral: true });
+      await response.catch(console.error);
+    }
+    return;
+  }
 
   // ── Button → open modal ───────────────────────────────────────────────────
   if (interaction.isButton() && interaction.customId.startsWith('open_modal_')) {
@@ -332,3 +387,4 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 client.login(DISCORD_TOKEN);
+
